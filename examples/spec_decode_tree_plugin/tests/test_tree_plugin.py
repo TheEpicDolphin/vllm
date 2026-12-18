@@ -7,13 +7,10 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from vllm.model_executor.layers.mamba.ops.causal_conv1d import causal_conv1d_update
-from vllm.third_party.flash_linear_attention.ops.fused_sigmoid_gating import (
-    fused_sigmoid_gating_delta_rule_update,
-)
-
+import torch.nn.functional as F
 from vllm_tree_plugin.commit import (
     PagedKVCommit,
+    chain_rows_,
     gather_path_rows_,
     restore_chain_positions,
 )
@@ -23,6 +20,11 @@ from vllm_tree_plugin.gdn import (
     gdn_tree_prep,
     gdn_tree_recurrent,
     tree_conv,
+)
+
+from vllm.model_executor.layers.mamba.ops.causal_conv1d import causal_conv1d_update
+from vllm.third_party.flash_linear_attention.ops.fused_sigmoid_gating import (
+    fused_sigmoid_gating_delta_rule_update,
 )
 
 DEVICE = "cuda"
@@ -83,6 +85,22 @@ def test_gather_path_rows_and_chain_positions():
     assert pos.tolist() == [10, 11, 12, 13, 0, 1, 2]
 
 
+def test_chain_rows_fuses_the_gathers_and_positions():
+    path = _i32([[0, 4, 5, 3, 4, 5, 6], [0, 1, 2, 3, 4, 5, 6], [0, 2, 3, 3, 4, 5, 6]])
+    path_len, qsl = _i32([3, 4, 3]), _i32([0, 7, 14, 21])
+    cu_num_logits = _i32([0, 7, 14, 21])
+    hs = [torch.randn(21, 2000, device=DEVICE).bfloat16() for _ in range(2)]
+    ids = torch.arange(100, 121, device=DEVICE, dtype=torch.int32)
+    pos = torch.tensor([5, 6, 7, 6, 6, 7, 7] * 3, device=DEVICE)
+    ref = [t.clone() for t in (*hs, ids, pos)]
+    restore_chain_positions(ref[3], qsl, cu_num_logits, 3, 7)
+    gather_path_rows_(ref[:2], path, path_len, qsl, 3)
+    gather_path_rows_([ref[2].view(torch.float32)], path, path_len, qsl, 3)
+    chain_rows_(hs, ids, pos, path, path_len, qsl, cu_num_logits, 3)
+    for got, want in zip((*hs, ids, pos), ref):
+        assert torch.equal(got, want)
+
+
 def _gdn_inputs(num_rows: int, seed: int = 0):
     gen = torch.Generator(device=DEVICE).manual_seed(seed)
 
@@ -102,15 +120,17 @@ def _gdn_inputs(num_rows: int, seed: int = 0):
     )
 
 
+@pytest.mark.parametrize("prefix_caching", [True, False])
 @pytest.mark.parametrize("batch_row", [0, 1])
 @pytest.mark.parametrize("num_accepted", [1, 3])
 def test_gdn_tree_matches_the_chain_and_commits_in_chain_order(
-    num_accepted: int, batch_row: int
+    num_accepted: int, batch_row: int, prefix_caching: bool
 ):
     """Each tree row's conv and recurrent outputs equal a chain verify of its
     root path. Committing a path ending at a row leaves the states and conv
-    windows a chain verify of that path leaves, at every depth `d`: state slot
-    and window offset `d`, read by a prefix-cache save and the next step."""
+    windows a chain verify of that path leaves at state slot and window offset
+    `d`: at every depth `d` with prefix caching, which may save any, else at
+    the last, which the next step reads."""
     rows, width, dim = len(PARENTS), 4, 48
     gen = torch.Generator(device=DEVICE).manual_seed(1)
     x = torch.randn(rows, dim, generator=gen, device=DEVICE).bfloat16()
@@ -183,12 +203,41 @@ def test_gdn_tree_matches_the_chain_and_commits_in_chain_order(
         stash,
         spec_rows,
     )
+    # The fused RMSNormGated epilogue, written to a given buffer.
+    zgen = torch.Generator(device=DEVICE).manual_seed(2)
+    z = torch.randn(o_tree.shape[1:], generator=zgen, device=DEVICE).bfloat16()
+    norm_w = torch.rand(v_dim, generator=zgen, device=DEVICE) + 0.5
+    gated = torch.empty_like(z)
+    gdn_tree_recurrent(
+        g["q"],
+        g["k"],
+        g["v"],
+        g["a"],
+        g["b"],
+        g["A_log"],
+        g["dt_bias"],
+        ssm,
+        qsl,
+        slots,
+        acc,
+        parents,
+        stash,
+        spec_rows,
+        gate=(z, norm_w, 1e-6, "silu"),
+        out=gated,
+    )
+    o = o_tree[0].float()
+    o = o * torch.rsqrt(o.pow(2).mean(-1, keepdim=True) + 1e-6) * norm_w
+    torch.testing.assert_close(
+        gated.float(), o * F.silu(z.float()), atol=3e-2, rtol=3e-2
+    )
     assert stash.h0_slot.tolist()[1 - batch_row] == 0
     layer = SimpleNamespace(
         kv_cache=(None, ssm),
         conv_state_view=lambda: conv,
         tree_stash=stash,
         conv_width=width,
+        cache_config=SimpleNamespace(enable_prefix_caching=prefix_caching),
     )
     commit = GDNTreeCommit([layer])
     verified = ssm.clone(), conv.clone(), stash.h0_slot.clone()
@@ -242,11 +291,11 @@ def test_gdn_tree_matches_the_chain_and_commits_in_chain_order(
         path_len[batch_row] = n
         commit(commit_path, path_len, 2)
         assert stash.h0_slot.eq(0).all()
-        # Every accepted depth, where a prefix-cache save may read it.
         for d in range(n):
-            torch.testing.assert_close(
-                ssm[slots[0, d]], chain_ssm[slots[0, d]], atol=1e-4, rtol=1e-4
-            )
+            if prefix_caching or d == n - 1:
+                torch.testing.assert_close(
+                    ssm[slots[0, d]], chain_ssm[slots[0, d]], atol=1e-4, rtol=1e-4
+                )
             torch.testing.assert_close(
                 conv[line, :, d : d + width - 1],
                 chain_conv[line, :, d : d + width - 1],

@@ -3,10 +3,10 @@
 """Dynamic draft trees for target-dependent autoregressive drafters (EAGLE,
 MTP), greedy only.
 
-From each request's root, every frontier node proposes its ``topk`` best
+From each request's root, every frontier node proposes its `topk` best
 children, scored by the product of draft probabilities along their path; the
-best ``topk`` children become the next frontier, for ``depth`` levels. The
-best ``num_speculative_tokens`` candidates, ranked with a small decay per depth
+best `topk` children become the next frontier, for `depth` levels. The
+best `num_speculative_tokens` candidates, ranked with a small decay per depth
 so that the set stays ancestor-closed, are the verify rows, parent first.
 
 The frontier attends to the request's committed draft KV (gathered once per
@@ -16,6 +16,7 @@ the paged cache, so one CUDA graph per batch size runs the whole expansion."""
 from dataclasses import dataclass
 
 import torch
+
 from vllm.triton_utils import tl, triton
 
 # Decay per depth when ranking candidates, as SGLang does: keeps a child
@@ -28,11 +29,15 @@ class TreeDraftAttnMetadata:
     """Draft attention for one expansion level: each frontier row attends to
     its request's committed draft KV plus its own ancestors' KV."""
 
-    # [B, L, Hkv, D] committed prefix keys/values; the first prefix_len[b]
-    # of request b are valid.
-    prefix_k: torch.Tensor
-    prefix_v: torch.Tensor
+    # The layer's paged cache `[num_blocks, Hkv, block_size, 2 * D]` and the
+    # committed prefix of request b: prefix_len[b] tokens from position
+    # prefix_start[b], at most max_prefix_len.
+    kv_cache: torch.Tensor
+    block_table: torch.Tensor
+    block_size: int
+    prefix_start: torch.Tensor
     prefix_len: torch.Tensor
+    max_prefix_len: int
     # [B, max_depth, K, Hkv, D] keys/values of the frontier nodes of each
     # level, and [B, K, max_depth] the slot of each frontier row's ancestor
     # per level (kept by _tree_level_kernel).
@@ -47,16 +52,20 @@ def _tree_attn_prefix_kernel(
     q_ptr,
     q_row_stride,
     q_head_stride,
-    k_ptr,
-    v_ptr,
-    kv_req_stride,
-    kv_token_stride,
-    kv_head_stride,
+    cache_ptr,
+    cache_block_stride,
+    cache_head_stride,
+    cache_token_stride,
+    block_table_ptr,
+    block_table_stride,
+    prefix_start_ptr,
     prefix_len_ptr,
     part_o_ptr,
     part_m_ptr,
     part_l_ptr,
     scale,
+    MANAGER_BLOCK: tl.constexpr,
+    CACHE_BLOCK: tl.constexpr,
     NUM_ROWS: tl.constexpr,
     GROUP: tl.constexpr,
     HEAD_DIM: tl.constexpr,
@@ -86,15 +95,26 @@ def _tree_attn_prefix_kernel(
     m_i = tl.full([BLOCK_M], float("-inf"), dtype=tl.float32)
     l_i = tl.zeros([BLOCK_M], dtype=tl.float32)
     acc = tl.zeros([BLOCK_M, HEAD_DIM], dtype=tl.float32)
-    kv_base = req * kv_req_stride + kv_head * kv_head_stride
+    start = tl.load(prefix_start_ptr + req)
     num_valid = tl.load(prefix_len_ptr + req)
     end = tl.minimum(split * CHUNK + CHUNK, num_valid)
     for n0 in range(split * CHUNK, end, BLOCK_N):
         n = n0 + tl.arange(0, BLOCK_N)
         valid = n < num_valid
-        offs = kv_base + n[:, None] * kv_token_stride + dims[None, :]
-        k = tl.load(k_ptr + offs, mask=valid[:, None], other=0.0)
-        v = tl.load(v_ptr + offs, mask=valid[:, None], other=0.0)
+        t = start + n
+        blk = tl.load(
+            block_table_ptr + req * block_table_stride + t // MANAGER_BLOCK,
+            mask=valid,
+            other=0,
+        )
+        slot = blk.to(tl.int64) * MANAGER_BLOCK + t % MANAGER_BLOCK
+        offs = (
+            (slot // CACHE_BLOCK) * cache_block_stride
+            + kv_head * cache_head_stride
+            + (slot % CACHE_BLOCK) * cache_token_stride
+        )[:, None] + dims[None, :]
+        k = tl.load(cache_ptr + offs, mask=valid[:, None], other=0.0)
+        v = tl.load(cache_ptr + offs + HEAD_DIM, mask=valid[:, None], other=0.0)
         s = tl.dot(q, tl.trans(k)) * scale
         s = tl.where(valid[None, :], s, float("-inf"))
         m_new = tl.maximum(m_i, tl.max(s, 1))
@@ -206,39 +226,55 @@ def tree_draft_attention(
     meta: TreeDraftAttnMetadata,
     scale: float,
     output: torch.Tensor,
+    chunk: int | None = None,
+    block_n: int = 64,
+    num_warps: int | None = None,
 ) -> None:
-    """query/output `[B * K, Hq, D]`, key/value `[B * K, Hkv, D]`."""
+    """query/output `[B * K, Hq, D]`, key/value `[B * K, Hkv, D]`; each
+    program of the prefix pass reads `chunk` tokens (by default about 1024
+    programs, in at most 128 chunks per request and kv head)."""
     num_reqs, _, topk, num_kv_heads, head_dim = meta.anc_k.shape
     num_heads = query.shape[1]
     group = num_heads // num_kv_heads
-    chunk = 256
-    num_splits = triton.cdiv(meta.prefix_k.shape[1], chunk)
+    if chunk is None:
+        splits = triton.cdiv(1024, num_reqs * num_kv_heads)
+        splits = min(128, triton.next_power_of_2(splits))
+        chunk = triton.next_power_of_2(triton.cdiv(meta.max_prefix_len, splits))
+        chunk = max(64, chunk)
+    if num_warps is None:
+        num_warps = 4 if head_dim >= 256 else 2
+    num_splits = triton.next_power_of_2(triton.cdiv(meta.max_prefix_len, chunk))
     rows = num_reqs * topk
     part_m = query.new_empty(rows, num_heads, num_splits, dtype=torch.float32)
     part_l = torch.empty_like(part_m)
     part_o = query.new_empty(rows, num_heads, num_splits, head_dim, dtype=torch.float32)
-    pk, pv = meta.prefix_k, meta.prefix_v
+    cache, block_table = meta.kv_cache, meta.block_table
     _tree_attn_prefix_kernel[(num_reqs, num_kv_heads, num_splits)](
         query,
         query.stride(0),
         query.stride(1),
-        pk,
-        pv,
-        pk.stride(0),
-        pk.stride(1),
-        pk.stride(2),
+        cache,
+        cache.stride(0),
+        cache.stride(1),
+        cache.stride(2),
+        block_table,
+        block_table.stride(0),
+        meta.prefix_start,
         meta.prefix_len,
         part_o,
         part_m,
         part_l,
         scale,
+        MANAGER_BLOCK=meta.block_size,
+        CACHE_BLOCK=cache.shape[2],
         NUM_ROWS=topk,
         GROUP=group,
         HEAD_DIM=head_dim,
         CHUNK=chunk,
-        BLOCK_N=64,
+        BLOCK_N=block_n,
         BLOCK_M=max(16, triton.next_power_of_2(topk * group)),
         NUM_SPLITS=num_splits,
+        num_warps=num_warps,
     )
     ak, av = meta.anc_k, meta.anc_v
     key = key.view(rows, num_kv_heads, head_dim)
@@ -295,36 +331,6 @@ class TreeDraftAttentionProxy:
         return output
 
 
-def gather_prefix_kv(
-    kv_cache: torch.Tensor,
-    block_table: torch.Tensor,
-    manager_block_size: int,
-    seq_lens: torch.Tensor,
-    max_len: int,
-    sliding_window: int | None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Gather each request's committed KV (`[B, L, Hkv, D]` each), valid up to
-    its returned length `[B]`, from a `[num_blocks, Hkv, block_size, 2 * D]`
-    layer cache. A sliding window keeps the last `sliding_window` keys."""
-    assert kv_cache.dim() == 4, "expects a [blocks, heads, tokens, 2 * D] cache"
-    device = kv_cache.device
-    if sliding_window is not None:
-        max_len = min(max_len, sliding_window)
-        first = (seq_lens - sliding_window).clamp(min=0)
-    else:
-        first = torch.zeros_like(seq_lens)
-    t = first[:, None] + torch.arange(max_len, device=device)[None]
-    valid = t < seq_lens[:, None]
-    t = torch.where(valid, t, 0)
-    num_valid = valid.sum(1, dtype=torch.int32)
-    blk = block_table.gather(1, (t // manager_block_size).long())
-    slot = blk.long() * manager_block_size + t % manager_block_size
-    kernel_block_size = kv_cache.shape[2]
-    kv = kv_cache[slot // kernel_block_size, :, slot % kernel_block_size]
-    k, v = kv.chunk(2, dim=-1)
-    return k, v, num_valid
-
-
 @triton.jit
 def _pack_score_index(x, idx):
     """Order-preserving int64 key: float bits in signed int order in the high
@@ -372,7 +378,7 @@ def _tree_level_kernel(
     NEXT: tl.constexpr,
     BLOCK_H: tl.constexpr,
 ):
-    """One tree level per request (frontier at depth ``depth``, the root's
+    """One tree level per request (frontier at depth `depth`, the root's
     children being depth 1): score the frontier's children into the candidate
     pool, then (NEXT) pick the next frontier and write its input ids, hidden
     states, positions and ancestor slots."""

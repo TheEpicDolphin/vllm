@@ -18,6 +18,7 @@ import os
 from collections.abc import Sequence
 
 import torch
+
 from vllm.config import get_layers_from_vllm_config
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.custom_op import PluggableLayer
@@ -322,12 +323,16 @@ def _gdn_tree_recurrent_kernel(
     stash_slots,
     spec_rows,
     stash_rows,
+    z,
+    norm_weight,
     stride_a,
     stride_b,
+    stride_z,
     stride_indices,
     stride_parents,
     stride_state,
     scale,
+    eps,
     H: tl.constexpr,
     HV: tl.constexpr,
     K: tl.constexpr,
@@ -336,14 +341,16 @@ def _gdn_tree_recurrent_kernel(
     BT: tl.constexpr,
     DOT: tl.constexpr,
     DOT_STATE: tl.constexpr,
+    GATE: tl.constexpr,
     LAUNCH_PDL: tl.constexpr,
 ):
     """Gated delta rule outputs of each request's tree rows in the chunked (WY)
     form, with the causal mask replaced by the ancestor mask and the decays
     taken along each row's root path.
     Writes no state: stashes, by batch row, what `GDNTreeCommit` needs to
-    write the accepted row's. One program per (value block, request x value
-    head)."""
+    write the accepted row's. With GATE (BV == V) the outputs are normalized
+    and gated as `RMSNormGated(norm_before_gate=True)`: GATE 1 silu, 2 sigmoid.
+    One program per (value block, request x value head)."""
     if LAUNCH_PDL:
         tl.extra.cuda.gdc_wait()
         tl.extra.cuda.gdc_launch_dependents()
@@ -432,6 +439,15 @@ def _gdn_tree_recurrent_kernel(
     qk = tl.dot(qq, tl.trans(kk), input_precision=DOT) * decay
     out = tl.dot(qq, tl.trans(s0), input_precision=DOT) * tl.exp(G)[:, None]
     out += tl.dot(qk, u, input_precision=DOT)
+    if GATE:
+        out *= tl.rsqrt(tl.sum(out * out, 1) / V + eps)[:, None]
+        out *= tl.load(norm_weight + o_v).to(tl.float32)[None, :]
+        zz = tl.load(
+            z + tok[:, None] * stride_z + i_hv * V + o_v[None, :],
+            mask=valid[:, None],
+            other=0.0,
+        ).to(tl.float32)
+        out *= zz * tl.sigmoid(zz) if GATE == 1 else tl.sigmoid(zz)
     tl.store(
         o + (tok[:, None] * HV + i_hv) * V + o_v[None, :],
         out.to(o.dtype.element_ty),
@@ -469,8 +485,10 @@ def gdn_tree_recurrent(
     parents: torch.Tensor,
     stash: GDNTreeStash,
     spec_rows: torch.Tensor,
+    gate: tuple[torch.Tensor, torch.Tensor, float, str] | None = None,
+    out: torch.Tensor | None = None,
     block_v: int | None = None,
-    num_warps: int = 4,
+    num_warps: int | None = None,
 ) -> torch.Tensor:
     """Tree verify of the gated delta rule: request `b` starts from slot
     `ssm_state_indices[b, num_accepted[b] - 1]`; no state is written, and
@@ -491,6 +509,9 @@ def gdn_tree_recurrent(
         parents: `[num_reqs, num_cols]` from `gdn_tree_prep`.
         stash: this layer's `GDNTreeStash`.
         spec_rows: `[num_reqs]` batch row of each request, for the stash.
+        gate: `(z [T, HV, V], weight [V], eps, activation)` to normalize and
+            gate the outputs (`RMSNormGated` with `norm_before_gate`).
+        out: `[T, HV, V]` to write the outputs to.
         block_v: value block per program (default by batch size).
         num_warps: warps per program.
 
@@ -508,12 +529,21 @@ def gdn_tree_recurrent(
         a = a.reshape(-1, num_v_heads).contiguous()
     if b.dim() != 2 or b.stride(1) != 1:
         b = b.reshape(-1, num_v_heads).contiguous()
-    o = torch.empty_like(v)
+    o = torch.empty_like(v) if out is None else out.view(v.shape)
     if num_reqs == 0:
         return o
-    if block_v is None:
-        # More value blocks when few requests keep the GPU busy.
-        block_v = min(v_dim, 32 if num_reqs * num_v_heads <= 24 else 64)
+    if gate is not None:
+        block_v = v_dim
+        z, norm_weight, eps, activation = gate
+        assert z.stride(-1) == 1 and z.stride(-2) == v_dim
+        gate_kind = {"silu": 1, "swish": 1, "sigmoid": 2}[activation]
+    else:
+        z, norm_weight, eps, gate_kind = o, o, 0.0, 0
+        if block_v is None:
+            # More value blocks when few requests keep the GPU busy.
+            block_v = min(v_dim, 32 if num_reqs * num_v_heads <= 24 else 64)
+    if num_warps is None:
+        num_warps = 8 if block_v > 64 else 4
     pdl = _tree_pdl_enabled()
     _gdn_tree_recurrent_kernel[(triton.cdiv(v_dim, block_v), num_reqs * num_v_heads)](
         q,
@@ -536,12 +566,16 @@ def gdn_tree_recurrent(
         stash.slots,
         spec_rows,
         stash.max_rows,
+        z,
+        norm_weight,
         a.stride(0),
         b.stride(0),
+        z.stride(0),
         ssm_state_indices.stride(0),
         parents.stride(0),
         ssm_state.stride(0),
         k_dim**-0.5,
+        eps,
         H=num_heads,
         HV=num_v_heads,
         K=k_dim,
@@ -550,6 +584,7 @@ def gdn_tree_recurrent(
         BT=16,
         DOT="tf32",
         DOT_STATE=gdn_tree_state_precision(),
+        GATE=gate_kind,
         LAUNCH_PDL=pdl,
         num_warps=num_warps,
         launch_pdl=pdl,
@@ -603,11 +638,11 @@ def _gdn_tree_commit_kernel(
     K: tl.constexpr,
     V: tl.constexpr,
     BV: tl.constexpr,
-    BT: tl.constexpr,
     DTYPE: tl.constexpr,
-    DOT: tl.constexpr,
+    ALL_DEPTHS: tl.constexpr,
 ):
-    """Each accepted depth `d`'s state, `exp(G_d) s0 + sum over the path rows
+    """Each accepted depth `d`'s state (only the last one's without
+    ALL_DEPTHS), `exp(G_d) s0 + sum over the path rows
     j <= d of exp(G_d - G_j) u_j k_j^T`, to spec slot `d`, where a chain verify
     leaves it. Programs (layer, request, value head x block)."""
     layer, b, pid = tl.program_id(0), tl.program_id(1), tl.program_id(2)
@@ -619,37 +654,31 @@ def _gdn_tree_commit_kernel(
     if (slot0 <= 0) | (depth < 0):
         return
     slots = tl.load(stash_slots_ptrs + layer).to(tl.pointer_type(tl.int32))
-    j = tl.arange(0, BT)
-    on = j <= depth
-    rows = tl.load(path_ptr + b * stride_path + j, mask=on, other=0)
-    srow = b * stash_rows + rows
     o_k = tl.arange(0, K)
     o_v = i_v * BV + tl.arange(0, BV)
     sk = tl.load(stash_k_ptrs + layer).to(tl.pointer_type(tl.float32))
     su = tl.load(stash_u_ptrs + layer).to(tl.pointer_type(tl.float32))
     sg = tl.load(stash_g_ptrs + layer).to(tl.pointer_type(tl.float32))
-    kk = tl.load(
-        sk + (srow[:, None] * H + i_h) * K + o_k[None, :], mask=on[:, None], other=0.0
-    )
-    uu = tl.load(
-        su + (srow[:, None] * HV + i_hv) * V + o_v[None, :],
-        mask=on[:, None],
-        other=0.0,
-    )
-    G = tl.load(sg + srow * HV + i_hv, mask=on, other=0.0)
     state = tl.load(state_ptrs + layer).to(tl.pointer_type(DTYPE))
     p_s = i_hv * V * K + o_v[:, None] * K + o_k[None, :]
     # Read before any store: a spec slot may be the one verification began from.
-    s0 = tl.load(state + slot0 * stride_state + p_s).to(tl.float32)
+    h = tl.load(state + slot0 * stride_state + p_s).to(tl.float32)
+    # h_d = exp(G_d - G_{d-1}) h_{d-1} + u_d k_d^T along the path, from s0.
+    G_prev = 0.0
     for d in range(0, depth + 1):
-        dst = tl.load(slots + b * stash_rows + d).to(tl.int64)
-        if dst > 0:
-            G_d = tl.sum(tl.where(j == d, G, 0.0))
-            c = tl.where(j <= d, tl.exp(G_d - G), 0.0)
-            h = s0 * tl.exp(G_d) + tl.dot(
-                tl.trans(uu), kk * c[:, None], input_precision=DOT
-            )
-            tl.store(state + dst * stride_state + p_s, h.to(DTYPE))
+        srow = b * stash_rows + tl.load(path_ptr + b * stride_path + d)
+        G_d = tl.load(sg + srow * HV + i_hv)
+        kk = tl.load(sk + (srow * H + i_h) * K + o_k)
+        uu = tl.load(su + (srow * HV + i_hv) * V + o_v)
+        h = h * tl.exp(G_d - G_prev) + uu[:, None] * kk[None, :]
+        G_prev = G_d
+        store = d == depth
+        if ALL_DEPTHS:
+            store = d >= 0
+        if store:
+            dst = tl.load(slots + b * stash_rows + d).to(tl.int64)
+            if dst > 0:
+                tl.store(state + dst * stride_state + p_s, h.to(DTYPE))
 
 
 @triton.jit
@@ -733,6 +762,9 @@ class GDNTreeCommit:
         if len(widths) != 1:
             raise ValueError("GDN layers differ in conv width")
         self.width = widths.pop()
+        # Prefix caching may save the state at any accepted depth; otherwise
+        # the next step reads only the last one's.
+        self.all_depths = layers[0].cache_config.enable_prefix_caching
         max_rows = stashes[0].max_rows
         if self.width - 2 + max_rows > convs[0].shape[2]:
             raise ValueError(
@@ -783,7 +815,7 @@ class GDNTreeCommit:
                 num_warps=4,
             )
             _, num_v_heads, v_dim, k_dim = self.state.shape
-            block_v = min(v_dim, 32)
+            block_v = min(v_dim, 16)
             _gdn_tree_commit_kernel[
                 (num_layers, num_reqs, num_v_heads * v_dim // block_v)
             ](
@@ -803,10 +835,9 @@ class GDNTreeCommit:
                 K=k_dim,
                 V=v_dim,
                 BV=block_v,
-                BT=16,
                 DTYPE=_TL_DTYPES[self.state.dtype],
-                DOT=gdn_tree_state_precision(),
-                num_warps=4,
+                ALL_DEPTHS=self.all_depths,
+                num_warps=2,
             )
         self.clear()
 
@@ -815,6 +846,9 @@ class GDNTreeCommit:
         _clear_slots_kernel[(self.h0_ptrs.shape[0],)](
             self.h0_ptrs, max_reqs, BLOCK=triton.next_power_of_2(max_reqs)
         )
+
+
+_GATE_MIN_PROGRAMS = 24
 
 
 @functools.cache
@@ -951,8 +985,6 @@ class TreeQwenGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
             raise ValueError("the tree GDN layer serves tree speculators only")
         if self.gdn_decode_kernel != "cuda":
             raise ValueError("GDN trees verify with the CUDA decode kernel only")
-        # Spec rows verify through _forward_core.
-        self.enable_fused_gdn_spec_decode = False
         from vllm.config import get_current_vllm_config
 
         self.tree_stash = GDNTreeStash(
@@ -983,6 +1015,30 @@ class TreeQwenGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
     def make_tree_commit(cls, layers: Sequence["TreeQwenGatedDeltaNetAttention"]):
         return GDNTreeCommit(layers)
 
+    def _tree_md(self):
+        metadata = get_forward_context().attn_metadata
+        md = metadata.get(self.prefix) if isinstance(metadata, dict) else None
+        return metadata, md, getattr(md, "tree", None)
+
+    def _forward_core_fused_norm(
+        self,
+        mixed_qkv: torch.Tensor,
+        b: torch.Tensor,
+        a: torch.Tensor,
+        output_gate: torch.Tensor,
+        core_attn_out: torch.Tensor,
+    ) -> None:
+        _, md, tree = self._tree_md()
+        if tree is None or md.num_prefills > 0 or md.num_decodes > 0:
+            # Mixed batches verify through _forward_core, then the norm.
+            return super()._forward_core_fused_norm(
+                mixed_qkv, b, a, output_gate, core_attn_out
+            )
+        n = md.num_actual_tokens
+        self._tree_core(
+            mixed_qkv[:n], b[:n], a[:n], md, tree, core_attn_out[:n], output_gate[:n]
+        )
+
     def _forward_core(
         self,
         mixed_qkv: torch.Tensor,
@@ -990,31 +1046,35 @@ class TreeQwenGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
         a: torch.Tensor,
         core_attn_out: torch.Tensor,
     ):
-        metadata = get_forward_context().attn_metadata
-        md = metadata.get(self.prefix) if isinstance(metadata, dict) else None
-        tree = getattr(md, "tree", None)
+        metadata, md, tree = self._tree_md()
         if tree is None:
             return super()._forward_core(mixed_qkv, b, a, core_attn_out)
         assert isinstance(md, GDNAttentionMetadata)
         num_tokens = md.num_actual_tokens
         if md.num_prefills == 0 and md.num_decodes == 0:
-            out = self._tree_core(
-                mixed_qkv[:num_tokens], b[:num_tokens], a[:num_tokens], md, tree
+            self._tree_core(
+                mixed_qkv[:num_tokens],
+                b[:num_tokens],
+                a[:num_tokens],
+                md,
+                tree,
+                core_attn_out[:num_tokens],
             )
-            core_attn_out[:num_tokens] = out.squeeze(0)
             return
         # A mixed batch: the spec rows verify the tree, the others run as on
         # main without them.
         spec_idx, non_spec_idx = md.spec_token_indx, md.non_spec_token_indx
         assert spec_idx is not None and non_spec_idx is not None
-        out = self._tree_core(
+        spec_out = core_attn_out.new_empty(spec_idx.shape[0], *core_attn_out.shape[1:])
+        self._tree_core(
             mixed_qkv.index_select(0, spec_idx),
             b.index_select(0, spec_idx),
             a.index_select(0, spec_idx),
             md,
             tree,
+            spec_out,
         )
-        core_attn_out.index_copy_(0, spec_idx, out.squeeze(0))
+        core_attn_out.index_copy_(0, spec_idx, spec_out)
         num_non_spec = non_spec_idx.shape[0]
         non_spec_md = dataclasses.replace(
             md,
@@ -1049,8 +1109,11 @@ class TreeQwenGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
         a: torch.Tensor,
         md: GDNAttentionMetadata,
         tree: GDNTreeMetadata,
-    ) -> torch.Tensor:
-        """`[1, T, HV, V]` outputs of the spec rows (in spec order)."""
+        out: torch.Tensor,
+        output_gate: torch.Tensor | None = None,
+    ) -> None:
+        """Writes the spec rows' outputs (in spec order) to `out` `[T, HV, V]`,
+        normalized and gated by `output_gate` if given."""
         indices = md.spec_state_indices_tensor
         qsl = md.spec_query_start_loc
         assert indices is not None and qsl is not None
@@ -1077,7 +1140,11 @@ class TreeQwenGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
         query = x[:q_size].view(1, rows, -1, self.head_k_dim)
         key = x[q_size : 2 * q_size].view(1, rows, -1, self.head_k_dim)
         value = x[2 * q_size :].view(1, rows, -1, self.head_v_dim)
-        return gdn_tree_recurrent(
+        # Few programs: value blocks keep the GPU busy, and the norm follows.
+        fuse = output_gate is not None and (
+            (qsl.shape[0] - 1) * value.shape[2] > _GATE_MIN_PROGRAMS
+        )
+        gdn_tree_recurrent(
             query,
             key,
             value,
@@ -1092,7 +1159,13 @@ class TreeQwenGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
             tree.parents,
             self.tree_stash,
             tree.spec_rows,
+            gate=(output_gate, self.norm.weight, self.norm.eps, self.norm.activation)
+            if fuse
+            else None,
+            out=out,
         )
+        if output_gate is not None and not fuse:
+            self._rms_norm_gated_cuda(out, output_gate, out)
 
 
 @functools.cache

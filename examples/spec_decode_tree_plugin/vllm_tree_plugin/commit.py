@@ -8,6 +8,7 @@ Every kernel reads its sizes on device: none syncs with the host."""
 from collections.abc import Sequence
 
 import torch
+
 from vllm.triton_utils import tl, triton
 
 # Element types that copy a cache entry bit for bit, by element size.
@@ -244,4 +245,116 @@ def restore_chain_positions(
         cu_num_logits,
         C=triton.next_power_of_2(max_rows),
         num_warps=1,
+    )
+
+
+@triton.jit
+def _chain_rows_kernel(
+    x_ptrs,  # [num_tensors] int64 data pointers of [num_tokens, hidden] floats
+    stride_x,
+    ids_ptr,
+    positions_ptr,
+    path_ptr,
+    stride_path,
+    path_len_ptr,
+    query_start_loc_ptr,
+    cu_num_logits_ptr,
+    hidden,
+    num_tensors,
+    C: tl.constexpr,
+    CP: tl.constexpr,
+    BLOCK: tl.constexpr,
+    DTYPE: tl.constexpr,
+):
+    b = tl.program_id(0)
+    rows = tl.arange(0, CP)
+    if tl.program_id(1) == 0:
+        n = tl.load(cu_num_logits_ptr + b + 1) - tl.load(cu_num_logits_ptr + b)
+        first = tl.load(query_start_loc_ptr + b + 1) - n
+        root = tl.load(positions_ptr + first)
+        tl.store(
+            positions_ptr + first + rows, root + rows, mask=(rows > 0) & (rows < n)
+        )
+    depth = tl.load(path_len_ptr + b) - 1
+    last = tl.load(path_ptr + b * stride_path + tl.maximum(depth, 0))
+    if (depth < 1) | (last == depth):
+        return
+    start = tl.load(query_start_loc_ptr + b).to(tl.int64)
+    if tl.program_id(1) == 0:
+        on = (rows >= 1) & (rows <= depth) & (rows < C)
+        src = tl.load(path_ptr + b * stride_path + rows, mask=on, other=0)
+        ids = tl.load(ids_ptr + start + src, mask=on)
+        tl.store(ids_ptr + start + rows, ids, mask=on)
+    cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    mask = cols < hidden
+    for t in range(num_tensors):
+        x_ptr = tl.load(x_ptrs + t).to(tl.pointer_type(DTYPE))
+        for j in range(1, C):
+            src_row = tl.load(path_ptr + b * stride_path + j)
+            if (j <= depth) & (src_row != j):
+                x = tl.load(x_ptr + (start + src_row) * stride_x + cols, mask=mask)
+                tl.store(x_ptr + (start + j) * stride_x + cols, x, mask=mask)
+
+
+def chain_rows_(
+    tensors: Sequence[torch.Tensor],
+    input_ids: torch.Tensor,
+    positions: torch.Tensor,
+    path: torch.Tensor,
+    path_len: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    cu_num_logits: torch.Tensor,
+    num_reqs: int,
+) -> None:
+    """The verify rows as the chain the accepted path committed, in one launch:
+    `restore_chain_positions`, and `gather_path_rows_` of `tensors` (same
+    layout) and of `input_ids`."""
+    if num_reqs == 0:
+        return
+    flats = [x.view(x.shape[0], -1) for x in tensors]
+    first = flats[0]
+    if any(
+        f.shape[1] != first.shape[1]
+        or f.stride() != first.stride()
+        or f.dtype != first.dtype
+        for f in flats
+    ):
+        restore_chain_positions(
+            positions, query_start_loc, cu_num_logits, num_reqs, path.shape[1]
+        )
+        gather_path_rows_(
+            [*flats, input_ids.view(torch.float32)],
+            path,
+            path_len,
+            query_start_loc,
+            num_reqs,
+        )
+        return
+    assert first.stride(1) == 1 and first.dtype in _TL_FLOAT
+    assert input_ids.dim() == 1 and input_ids.element_size() == 4
+    key = tuple(f.data_ptr() for f in flats)
+    ptrs = _POINTER_TABLES.get(key)
+    if ptrs is None:
+        ptrs = torch.tensor(key, dtype=torch.int64, device=first.device)
+        _POINTER_TABLES[key] = ptrs
+    hidden = first.shape[1]
+    block = min(1024, triton.next_power_of_2(hidden))
+    rows = path.shape[1]
+    _chain_rows_kernel[(num_reqs, triton.cdiv(hidden, block))](
+        ptrs,
+        first.stride(0),
+        input_ids,
+        positions,
+        path,
+        path.stride(0),
+        path_len,
+        query_start_loc,
+        cu_num_logits,
+        hidden,
+        len(flats),
+        C=rows,
+        CP=triton.next_power_of_2(rows),
+        BLOCK=block,
+        DTYPE=_TL_FLOAT[first.dtype],
+        num_warps=4,
     )

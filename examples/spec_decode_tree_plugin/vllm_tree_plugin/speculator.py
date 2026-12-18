@@ -16,6 +16,7 @@ from typing import Any
 
 import torch
 from torch import nn
+
 from vllm.compilation.cudagraph_pool import capture_pool
 from vllm.config import VllmConfig, get_layers_from_vllm_config
 from vllm.distributed.parallel_state import graph_capture
@@ -27,10 +28,9 @@ from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.spec_decode.eagle.speculator import EagleSpeculator
 from vllm.v1.worker.gpu.spec_decode.mtp.speculator import MTPSpeculator
-
 from vllm_tree_plugin.commit import (
     PagedKVCommit,
-    gather_path_rows_,
+    chain_rows_,
     restore_chain_positions,
 )
 from vllm_tree_plugin.config import tree_options
@@ -40,7 +40,6 @@ from vllm_tree_plugin.draft_tree import (
     TreeDraftAttnMetadata,
     _tree_level_kernel,
     _tree_select_kernel,
-    gather_prefix_kv,
 )
 from vllm_tree_plugin.topk_logprobs import topk_logprobs
 
@@ -83,11 +82,29 @@ class TreeSpeculatorMixin:
         self.kv_commit: PagedKVCommit | None = None
         self.state_commits: list[Any] | None = None
         self._dummy_run = False
-        # The draft prefill reads the accepted path as a chain, which the
-        # target's tree attention metadata does not describe.
-        self.can_reuse_target_attn_metadata = False
 
     # Runner hooks.
+
+    def set_attn(self, *args, **kwargs) -> None:
+        super().set_attn(*args, **kwargs)  # type: ignore[misc]
+        # The draft prefill reads the accepted path as a chain. It reuses the
+        # target's metadata when the draft layers have KV cache groups of their
+        # own, which then never verify trees.
+        draft_groups = [
+            group
+            for groups in self.target_attn_groups
+            for group in groups
+            if self.draft_attn_layer_names & set(group.layer_names)
+        ]
+        if not all(
+            set(g.layer_names) <= self.draft_attn_layer_names for g in draft_groups
+        ):
+            self.can_reuse_target_attn_metadata = False
+            return
+        for group in draft_groups:
+            for builder in group.metadata_builders:
+                if hasattr(builder, "_tree_planner"):
+                    builder._tree_planner = None
 
     def add_request(self, req_index: int, new_req_data) -> None:
         super().add_request(req_index, new_req_data)  # type: ignore[misc]
@@ -209,31 +226,26 @@ class TreeSpeculatorMixin:
             for commit in self.state_commits or ():
                 commit.clear()
         num_reqs = input_batch.num_reqs
-        if not dummy_run and input_batch.num_draft_tokens > 0:
+        path = input_batch.spec_tree_path
+        if not dummy_run and path is not None:
+            # The verify rows as the chain the accepted path committed.
+            chain_rows_(
+                [last_hidden_states, *(aux_hidden_states or ())],
+                input_batch.input_ids,
+                input_batch.positions,
+                path,
+                num_sampled,
+                input_batch.query_start_loc,
+                input_batch.cu_num_logits,
+                num_reqs,
+            )
+        elif not dummy_run and input_batch.num_draft_tokens > 0:
             restore_chain_positions(
                 input_batch.positions,
                 input_batch.query_start_loc,
                 input_batch.cu_num_logits,
                 num_reqs,
                 self.num_speculative_steps + 1,
-            )
-        path = input_batch.spec_tree_path
-        if not dummy_run and path is not None:
-            # The verify rows as the chain the accepted path committed.
-            qsl = input_batch.query_start_loc
-            gather_path_rows_(
-                [last_hidden_states, *(aux_hidden_states or ())],
-                path,
-                num_sampled,
-                qsl,
-                num_reqs,
-            )
-            gather_path_rows_(
-                [input_batch.input_ids.view(torch.float32)],
-                path,
-                num_sampled,
-                qsl,
-                num_reqs,
             )
         return super().propose(  # type: ignore[misc]
             input_batch,
@@ -359,24 +371,26 @@ class TreeSpeculatorMixin:
         block_size = self.block_tables.block_sizes[gid]
         anc_slot = pool["anc_slot"][:num_reqs]
         metas: dict[str, TreeDraftAttnMetadata] = {}
+        seq_lens = root_pos + 1
         for name, layer in self.tree_draft_layers.items():
-            # A fixed prefix length keeps the expansion graph-capturable.
             window = layer.impl.sliding_window[0]
-            pk, pv, prefix_len = gather_prefix_kv(
-                layer.kv_cache,
-                block_table,
-                block_size,
-                root_pos + 1,
-                self.max_model_len,
-                window + 1 if window >= 0 else None,
-            )
-            anc_shape = (num_reqs, depth, topk, *pk.shape[2:])
+            max_prefix_len = self.max_model_len
+            prefix_start = torch.zeros_like(seq_lens)
+            if window >= 0:
+                max_prefix_len = min(max_prefix_len, window + 1)
+                prefix_start = (seq_lens - max_prefix_len).clamp(min=0)
+            cache = layer.kv_cache
+            assert cache.dim() == 4, "expects a [blocks, heads, tokens, 2 * D] cache"
+            anc_shape = (num_reqs, depth, topk, cache.shape[1], cache.shape[3] // 2)
             metas[name] = TreeDraftAttnMetadata(
-                prefix_k=pk,
-                prefix_v=pv,
-                prefix_len=prefix_len,
-                anc_k=pk.new_empty(anc_shape),
-                anc_v=pv.new_empty(anc_shape),
+                kv_cache=cache,
+                block_table=block_table,
+                block_size=block_size,
+                prefix_start=prefix_start,
+                prefix_len=(seq_lens - prefix_start).to(torch.int32),
+                max_prefix_len=max_prefix_len,
+                anc_k=cache.new_empty(anc_shape),
+                anc_v=cache.new_empty(anc_shape),
                 anc_slot=anc_slot,
             )
 

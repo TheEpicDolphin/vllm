@@ -2,32 +2,42 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """FlashInfer that verifies trees: the `CUSTOM` attention backend.
 
-The decode rows of a batch run FlashInfer's FA2 prefill with a packed custom
-mask in which each verify row sees its context, itself and its ancestors along
-`CommonAttentionMetadata.spec_tree_parents`. Prefill rows of a mixed batch run
-as in FlashInfer. The wrappers are CUDA-graph capturable: each step writes the
-mask and page indices into their persistent buffers, and plans only when a
-request's padded KV length or the query layout changes."""
+Each verify row sees its context, itself and its ancestors along
+`CommonAttentionMetadata.spec_tree_parents`. A batch of decodes with the same
+number of rows runs trtllm-gen decode over the context, the rows folded into
+the heads, and merges each row's attention over its ancestors in one more
+kernel. Other batches (and backends without trtllm-gen) run the decode rows
+through FlashInfer's FA2 prefill with a packed custom mask, CUDA-graph
+capturable: each step writes the mask and page indices into their persistent
+buffers, and plans only when a request's padded KV length or the query layout
+changes. Prefill rows of a mixed batch run as in FlashInfer."""
 
+import dataclasses
 import os
 
 import numpy as np
 import torch
 from flashinfer import BatchPrefillWithPagedKVCacheWrapper
+from flashinfer.decode import trtllm_batch_decode_with_kv_cache
+
 from vllm.config import VllmConfig
 from vllm.distributed.parallel_state import get_dcp_world_size_and_rank
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.math_utils import cdiv
+from vllm.utils.torch_utils import canonicalize_singleton_dim_strides
 from vllm.v1.attention.backend import CommonAttentionMetadata
 from vllm.v1.attention.backends.flashinfer import (
     FlashInferBackend,
     FlashInferImpl,
     FlashInferMetadata,
     FlashInferMetadataBuilder,
+    _get_trtllm_workspace_buffer,
 )
 from vllm.v1.attention.backends.utils import get_flashinfer_layout_string
 from vllm.v1.kv_cache_interface import AttentionSpec
+from vllm_tree_plugin.gdn import _tree_pdl_enabled
 
 # Tree plans pad KV lengths to this many tokens (a multiple of the page size;
 # 0: the page size) and are reused while the padding holds. Padding past the
@@ -61,6 +71,162 @@ def _tree_row_mask_kernel(
                 tl.debug_barrier()
                 mask |= tl.load(row_mask_ptr + start + parent)
             tl.store(row_mask_ptr + start + j, mask)
+
+
+@triton.jit
+def _tree_verify_merge_kernel(
+    q_ptr,  # [T, HQ, D]
+    stride_qt,
+    stride_qh,
+    cache_ptr,  # paged, K then V in each token's last dim
+    stride_block,
+    stride_head,
+    stride_tok,
+    block_table_ptr,
+    stride_table,
+    prefix_len_ptr,  # [num_reqs]
+    row_mask_ptr,  # [T] bit j set if the row sees row j
+    o_ctx_ptr,  # [num_reqs, HKV * R * G, D] context outputs, rows folded
+    lse_ctx_ptr,  # [num_reqs, HKV * R * G] their log2 LSE
+    out_ptr,  # [T, HQ, D]
+    stride_ot,
+    stride_oh,
+    scale,
+    R: tl.constexpr,
+    G: tl.constexpr,
+    HKV: tl.constexpr,
+    D: tl.constexpr,
+    PAGE: tl.constexpr,
+    BLOCK_R: tl.constexpr,
+    LAUNCH_PDL: tl.constexpr,
+):
+    """Attention of each verify row over its ancestors (this step's keys at
+    the context's end, in row order), merged with its context attention.
+    Programs (request, q head)."""
+    if LAUNCH_PDL:
+        tl.extra.cuda.gdc_wait()
+        tl.extra.cuda.gdc_launch_dependents()
+    b, h = tl.program_id(0), tl.program_id(1)
+    g, hh = h // G, h % G
+    r = tl.arange(0, BLOCK_R)
+    valid = r < R
+    tok = b * R + r
+    d = tl.arange(0, D)
+    q = tl.load(
+        q_ptr + tok[:, None] * stride_qt + h * stride_qh + d[None, :],
+        mask=valid[:, None],
+        other=0.0,
+    )
+    start = tl.load(prefix_len_ptr + b)
+    t = start + tl.where(valid, r, 0)
+    blk = tl.load(block_table_ptr + b * stride_table + t // PAGE).to(tl.int64)
+    base = blk * stride_block + g * stride_head + (t % PAGE) * stride_tok
+    k = tl.load(cache_ptr + base[:, None] + d[None, :], mask=valid[:, None], other=0.0)
+    v = tl.load(
+        cache_ptr + base[:, None] + D + d[None, :], mask=valid[:, None], other=0.0
+    )
+    s = tl.dot(q, tl.trans(k)) * scale
+    bits = tl.load(row_mask_ptr + tok, mask=valid, other=0)
+    sees = (((bits[:, None] >> r[None, :]) & 1) != 0) & valid[None, :]
+    s = tl.where(sees, s, float("-inf"))
+    m = tl.max(s, 1)
+    p = tl.exp(s - m[:, None])
+    p = tl.where(sees, p, 0.0)
+    denom = tl.sum(p, 1)
+    o = tl.dot(p.to(v.dtype), v) / denom[:, None]
+    lse = m + tl.log(denom)
+    j = b * (HKV * R * G) + (g * R + r) * G + hh
+    has_ctx = start > 0
+    lse_ctx = tl.load(lse_ctx_ptr + j, mask=valid, other=0.0) * 0.6931471805599453
+    lse_ctx = tl.where(has_ctx, lse_ctx, float("-inf"))
+    o_ctx = tl.load(o_ctx_ptr + j[:, None] * D + d[None, :], mask=valid[:, None])
+    o_ctx = tl.where(has_ctx, o_ctx.to(tl.float32), 0.0)
+    mx = tl.maximum(lse, lse_ctx)
+    w_ctx = tl.exp(lse_ctx - mx)
+    w = tl.exp(lse - mx)
+    o = (o_ctx * w_ctx[:, None] + o * w[:, None]) / (w_ctx + w)[:, None]
+    tl.store(
+        out_ptr + tok[:, None] * stride_ot + h * stride_oh + d[None, :],
+        o.to(out_ptr.dtype.element_ty),
+        mask=valid[:, None],
+    )
+
+
+@dataclasses.dataclass
+class TreeTrtllmVerify:
+    """A uniform decode batch's tree verify through trtllm-gen."""
+
+    rows: int
+    block_table: torch.Tensor  # [num_reqs, max_blocks]
+    prefix_lens: torch.Tensor  # [num_reqs] context lengths
+    max_seq_len: int
+    row_mask: torch.Tensor  # [num_reqs * rows]
+
+    def run(
+        self,
+        impl: "TreeFlashInferImpl",
+        layer: torch.nn.Module,
+        query: torch.Tensor,
+        kv_cache: torch.Tensor,
+        out: torch.Tensor,
+    ) -> None:
+        num_reqs, rows = self.prefix_lens.shape[0], self.rows
+        num_heads, num_kv_heads, dim = impl.num_heads, impl.num_kv_heads, impl.head_size
+        group = num_heads // num_kv_heads
+        # The rows of a kv head's queries next to each other, as its heads.
+        folded = (
+            query.view(num_reqs, rows, num_kv_heads, group, dim)
+            .transpose(1, 2)
+            .reshape(num_reqs, num_kv_heads * rows * group, dim)
+        )
+        folded = canonicalize_singleton_dim_strides(folded.contiguous())
+        o_ctx = torch.empty_like(folded)
+        lse_ctx = folded.new_empty(folded.shape[:2], dtype=torch.float32)
+        k_cache, v_cache = kv_cache.split(dim, dim=-1)
+        pdl = _tree_pdl_enabled()
+        trtllm_batch_decode_with_kv_cache(
+            query=folded,
+            kv_cache=(k_cache, v_cache),
+            workspace_buffer=_get_trtllm_workspace_buffer(),
+            block_tables=self.block_table,
+            seq_lens=self.prefix_lens,
+            max_seq_len=self.max_seq_len,
+            bmm1_scale=impl.scale,
+            out=o_ctx,
+            kv_layout="HND",
+            backend="trtllm-gen",
+            lse=lse_ctx,
+            return_lse=True,
+            multi_ctas_kv_counter_buffer=impl._multi_ctas_kv_counter_buffer,
+        )
+        _tree_verify_merge_kernel[(num_reqs, num_heads)](
+            query,
+            query.stride(0),
+            query.stride(1),
+            kv_cache,
+            kv_cache.stride(0),
+            kv_cache.stride(1),
+            kv_cache.stride(2),
+            self.block_table,
+            self.block_table.stride(0),
+            self.prefix_lens,
+            self.row_mask,
+            o_ctx,
+            lse_ctx,
+            out,
+            out.stride(0),
+            out.stride(1),
+            impl.scale,
+            R=rows,
+            G=group,
+            HKV=num_kv_heads,
+            D=dim,
+            PAGE=kv_cache.shape[2],
+            BLOCK_R=max(16, triton.next_power_of_2(rows)),
+            LAUNCH_PDL=pdl,
+            num_warps=4,
+            launch_pdl=pdl,
+        )
 
 
 @triton.jit
@@ -191,6 +357,8 @@ class TreeFA2Planner:
         # last upload: plan() uploads without blocking and the CPU runs ahead.
         self.pinned: dict[int, list[dict]] = {}
         self.num_plans = 0
+        # Per batch size, the step whose row masks the trtllm path wrote.
+        self.mask_step: dict[int, torch.Tensor] = {}
         # Per batch size, the last plan's key and device-side offsets.
         self.reuse: dict[int, dict] = {}
         # Per batch size, the step it last prepared (its tree_parents tensor)
@@ -246,6 +414,28 @@ class TreeFA2Planner:
             )
         return wrapper
 
+    def row_masks(
+        self, batch_size: int, tree_parents: torch.Tensor, qo_indptr: torch.Tensor
+    ) -> torch.Tensor:
+        """The step's row masks, written by its first group."""
+        if self.mask_step.get(batch_size) is not tree_parents:
+            self._row_masks(batch_size, tree_parents, qo_indptr)
+            self.mask_step[batch_size] = tree_parents
+        return self.row_mask
+
+    def _row_masks(
+        self, batch_size: int, tree_parents: torch.Tensor, qo_indptr: torch.Tensor
+    ) -> None:
+        _tree_row_mask_kernel[(batch_size,)](
+            tree_parents,
+            tree_parents.stride(0),
+            qo_indptr,
+            self.row_mask,
+            ROWS=tree_parents.shape[1],
+            MAX_Q=triton.next_power_of_2(self.max_rows),
+            num_warps=1,
+        )
+
     def prepare(
         self,
         wrapper: BatchPrefillWithPagedKVCacheWrapper,
@@ -289,15 +479,7 @@ class TreeFA2Planner:
             )
             cached["key"] = key
             self.reuse[batch_size] = cached
-        _tree_row_mask_kernel[(batch_size,)](
-            tree_parents,
-            tree_parents.stride(0),
-            qo_indptr,
-            self.row_mask,
-            ROWS=tree_parents.shape[1],
-            MAX_Q=triton.next_power_of_2(self.max_rows),
-            num_warps=1,
-        )
+        self._row_masks(batch_size, tree_parents, qo_indptr)
         self._copy_page_indices(wrapper, cached, block_table, seq_lens, page_size)
         mask_buf = self.buffers[batch_size]["custom_mask_buf"]
         block = 256
@@ -421,6 +603,15 @@ class TreeFlashInferMetadataBuilder(FlashInferMetadataBuilder):
         self._tree_wrappers: dict[int, BatchPrefillWithPagedKVCacheWrapper] = {}
         if spec is None or not spec.num_speculative_tokens:
             return
+        self._tree_trtllm = (
+            current_platform.is_device_capability_family(100)
+            and self.window_left == -1
+            and not self.logits_soft_cap
+            and get_flashinfer_layout_string(self.kv_cache_layout) == "HND"
+        )
+        self._tree_prefix_lens = torch.zeros(
+            vllm_config.scheduler_config.max_num_seqs, dtype=torch.int32, device=device
+        )
         reason = self._tree_decline_reason()
         if reason is not None:
             raise ValueError(f"FlashInfer does not verify trees with {reason}")
@@ -457,10 +648,43 @@ class TreeFlashInferMetadataBuilder(FlashInferMetadataBuilder):
             and common_attn_metadata.causal is True
             and metadata.num_decodes > 0
         ):
-            metadata.tree = self._build_tree(
-                common_attn_metadata, metadata.num_decodes, parents
-            )
+            num_decodes = metadata.num_decodes
+            rows = metadata.num_decode_tokens // num_decodes
+            if (
+                self._tree_trtllm
+                and metadata.num_prefill_tokens == 0
+                and rows * num_decodes == metadata.num_decode_tokens
+                and rows <= self._tree_planner.max_rows
+            ):
+                metadata.tree = self._build_tree_trtllm(
+                    common_attn_metadata, num_decodes, rows, parents
+                )
+            else:
+                metadata.tree = self._build_tree(
+                    common_attn_metadata, num_decodes, parents
+                )
         return metadata
+
+    def _build_tree_trtllm(
+        self,
+        cm: CommonAttentionMetadata,
+        num_decodes: int,
+        rows: int,
+        parents: torch.Tensor,
+    ) -> TreeTrtllmVerify:
+        assert self._tree_planner is not None
+        prefix_lens = self._tree_prefix_lens[:num_decodes]
+        torch.sub(cm.seq_lens[:num_decodes], rows, out=prefix_lens)
+        prefix_lens.clamp_(min=0)
+        return TreeTrtllmVerify(
+            rows=rows,
+            block_table=cm.block_table_tensor[:num_decodes],
+            prefix_lens=prefix_lens,
+            max_seq_len=cm.max_seq_len,
+            row_mask=self._tree_planner.row_masks(
+                num_decodes, parents, cm.query_start_loc[: num_decodes + 1]
+            ),
+        )
 
     def _build_tree(
         self,
@@ -547,6 +771,15 @@ class TreeFlashInferImpl(FlashInferImpl):
         assert output_scale is None
         num_decode_tokens = attn_metadata.num_decode_tokens
         kv = kv_cache.permute(*attn_metadata.kv_cache_layout.layer_view_order)
+        if isinstance(tree, TreeTrtllmVerify):
+            tree.run(
+                self,
+                layer,
+                query[:num_decode_tokens],
+                canonicalize_singleton_dim_strides(kv),
+                output[:num_decode_tokens],
+            )
+            return output
         tree.run(
             query[:num_decode_tokens],
             kv.split(self.head_size, dim=-1),
