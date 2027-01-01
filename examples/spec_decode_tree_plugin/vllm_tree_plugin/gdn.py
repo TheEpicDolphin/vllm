@@ -1029,12 +1029,18 @@ class TreeQwenGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
         core_attn_out: torch.Tensor,
     ) -> None:
         _, md, tree = self._tree_md()
-        if tree is None or md.num_prefills > 0 or md.num_decodes > 0:
-            # Mixed batches verify through _forward_core, then the norm.
+        if tree is None:
             return super()._forward_core_fused_norm(
                 mixed_qkv, b, a, output_gate, core_attn_out
             )
         n = md.num_actual_tokens
+        if md.num_prefills > 0 or md.num_decodes > 0:
+            # Mixed batches verify through _forward_core, then the norm.
+            self._forward_core(mixed_qkv, b, a, core_attn_out)
+            self._rms_norm_gated_cuda(
+                core_attn_out[:n], output_gate[:n], core_attn_out[:n]
+            )
+            return
         self._tree_core(
             mixed_qkv[:n], b[:n], a[:n], md, tree, core_attn_out[:n], output_gate[:n]
         )
@@ -1045,11 +1051,14 @@ class TreeQwenGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
         b: torch.Tensor,
         a: torch.Tensor,
         core_attn_out: torch.Tensor,
+        skip_spec: bool = False,
     ):
         metadata, md, tree = self._tree_md()
         if tree is None:
-            return super()._forward_core(mixed_qkv, b, a, core_attn_out)
-        assert isinstance(md, GDNAttentionMetadata)
+            return super()._forward_core(
+                mixed_qkv, b, a, core_attn_out, skip_spec=skip_spec
+            )
+        assert isinstance(md, GDNAttentionMetadata) and not skip_spec
         num_tokens = md.num_actual_tokens
         if md.num_prefills == 0 and md.num_decodes == 0:
             self._tree_core(

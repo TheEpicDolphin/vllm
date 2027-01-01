@@ -129,18 +129,13 @@ class TreeSpeculatorMixin:
 
     def capture(self) -> None:
         # The draft prefill graphs as on main; the tree expansion in place of
-        # the draft decode graphs. The draft prefill captures on the target's
-        # input buffers, whose dummy batches carry chain tree parents: a
-        # drafter's metadata has none (`_build_drafter_attn_metadata`).
-        buffers = self.target_input_buffers
-        steps, chain = self.num_speculative_steps, buffers.spec_tree_chain
+        # the draft decode graphs.
+        steps = self.num_speculative_steps
         self.num_speculative_steps = 1
-        buffers.spec_tree_chain = None
         try:
             super().capture()  # type: ignore[misc]
         finally:
             self.num_speculative_steps = steps
-            buffers.spec_tree_chain = chain
         self._capture_tree()
 
     # Commit.
