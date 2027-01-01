@@ -156,28 +156,6 @@ class InputProcessor:
         )
         params.watermarking = watermarking
 
-    @staticmethod
-    def _validate_spec_tree_params(params: SamplingParams) -> None:
-        """Tree verification computes no logprobs, and a tree's verify rows
-        don't share the preceding rows that these features read as each row's
-        history."""
-        unsupported = {
-            "logprobs": params.logprobs is not None,
-            "logprob_token_ids": params.logprob_token_ids is not None,
-            "repetition_penalty": params.repetition_penalty != 1.0,
-            "frequency_penalty": params.frequency_penalty != 0.0,
-            "presence_penalty": params.presence_penalty != 0.0,
-            "bad_words": bool(params.bad_words),
-            "thinking_token_budget": params.thinking_token_budget is not None,
-            "structured_outputs": params.structured_outputs is not None,
-        }
-        for name, used in unsupported.items():
-            if used:
-                raise VLLMValidationError(
-                    f"{name} is not supported with tree speculative decoding",
-                    parameter=name,
-                )
-
     def _validate_params(
         self,
         params: SamplingParams | PoolingParams,
@@ -212,12 +190,6 @@ class InputProcessor:
                     "--kv-sharing-fast-prefill; disable it for scoring.",
                     parameter="prompt_logprob_token_ids",
                 )
-
-            if (
-                self.speculative_config is not None
-                and self.speculative_config.speculator_config.drafts_trees
-            ):
-                self._validate_spec_tree_params(params)
 
             self.validate_logits_processors_params(params)
 
@@ -352,9 +324,10 @@ class InputProcessor:
     ) -> str:
         """When enable_tower_connector_lora is True, multi-modal embeddings
         vary depending on the LoRA request. Therefore, the mm_hash must be
-        generated based on the adapter name and path to prevent incorrect
-        cache hits when the same name is loaded from a different path.
-        Paths must identify immutable adapter versions for persistent cache reuse.
+        generated based on the adapter name, path and version (if set) to
+        prevent incorrect cache hits when the same name is loaded with different
+        weights. Together they must identify immutable adapter weights for
+        persistent cache reuse.
         """
         if (
             lora_request is None
@@ -362,10 +335,13 @@ class InputProcessor:
             or not self.lora_config.enable_tower_connector_lora
         ):
             return mm_hash
-        adapter_hash = hash_factors(
-            {"lora_name": lora_request.lora_name, "lora_path": lora_request.lora_path}
-        )
-        return f"{adapter_hash}:{mm_hash}"
+        factors = {
+            "lora_name": lora_request.lora_name,
+            "lora_path": lora_request.lora_path,
+        }
+        if lora_request.lora_version is not None:
+            factors["lora_version"] = lora_request.lora_version
+        return f"{hash_factors(factors)}:{mm_hash}"
 
     def inject_into_mm_cache(
         self,

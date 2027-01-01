@@ -37,9 +37,6 @@ class InputBuffers:
         self.dcp_local_seq_lens = torch.zeros(
             max_num_reqs, dtype=torch.int32, device=device
         )
-        # Chain parents of every request, set when the speculator drafts trees:
-        # dummy batches (CUDA graph capture included) verify chains as trees.
-        self.spec_tree_chain: torch.Tensor | None = None
 
 
 @dataclass(slots=True)
@@ -122,7 +119,8 @@ class InputBatch:
     # (cudagraph capture) batches, which run the KV-sharing layers in full.
     fast_prefill: "FastPrefillBatchMetadata | None" = None
 
-    # Set only on a PCP rank-local batch.
+    # Set by PCPManager on PCP-partitioned batches, including capture and
+    # profiling batches (see CommonAttentionMetadata.pcp_partitioned).
     pcp: "PCPBatchMetadata | None" = None
 
     # [num_reqs] prefilling rows that schedule one new prompt token (excluding
@@ -157,10 +155,11 @@ class InputBatch:
         is_padding: bool = True,
         uniform_token_count: int | None = None,
         is_prefill: bool = False,
+        num_reqs_after_padding: int | None = None,
     ) -> "InputBatch":
         assert 0 < num_reqs <= num_tokens
         device = input_buffers.device
-        num_reqs_after_padding = num_reqs
+        num_reqs_after_padding = max(num_reqs, num_reqs_after_padding or 0)
         num_tokens_after_padding = num_tokens
         if uniform_token_count is not None:
             # Keep the uniform rows; any remaining graph capacity is padding.
@@ -221,6 +220,23 @@ class InputBatch:
         seq_lens_cpu_upper_bound = torch.from_numpy(
             np.pad(num_scheduled_tokens, (0, num_reqs_after_padding - num_reqs))
         )
+        if is_prefill:
+            # PCP derives rank-local seq_lens from local_end_positions + 1;
+            # all-zero positions would collapse seq_lens to 1 < query_len.
+            local_pos = np.arange(num_tokens, dtype=np.int64) - np.repeat(
+                query_start_loc_np[:num_reqs], num_scheduled_tokens
+            )
+            positions[:num_tokens].copy_(torch.from_numpy(local_pos))
+            prefill_len_np = num_scheduled_tokens.copy()
+            is_prefilling_np = np.ones(num_reqs, dtype=np.bool_)
+            has_prefill = True
+            decode_graph_eligible = False
+        else:
+            prefill_len_np = np.zeros(num_reqs, dtype=np.int32)
+            is_prefilling_np = np.zeros(num_reqs, dtype=np.bool_)
+            has_prefill = False
+            decode_graph_eligible = True
+
         return cls(
             req_ids=req_ids,
             num_reqs=num_reqs,
@@ -240,16 +256,12 @@ class InputBatch:
             seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
             dcp_local_seq_lens=None,
             num_computed_tokens_np=np.zeros(num_reqs, dtype=np.int32),
-            prefill_len_np=(
-                num_scheduled_tokens.copy()
-                if is_prefill
-                else np.zeros(num_reqs, dtype=np.int32)
-            ),
+            prefill_len_np=prefill_len_np,
             num_computed_prefill_tokens_np=np.zeros(num_reqs, dtype=np.int32),
-            is_prefilling_np=np.full(num_reqs, is_prefill, dtype=np.bool_),
-            has_prefill=is_prefill,
+            is_prefilling_np=is_prefilling_np,
+            has_prefill=has_prefill,
             max_seq_len_np=None,
-            decode_graph_eligible=not is_prefill,
+            decode_graph_eligible=decode_graph_eligible,
             input_ids=input_ids,
             positions=positions,
             is_padding=is_padding,
@@ -259,11 +271,6 @@ class InputBatch:
             has_structured_output_reqs=False,
             prompt_lens=None,
             max_query_len=max_query_len,
-            spec_tree_parents=(
-                None
-                if input_buffers.spec_tree_chain is None
-                else input_buffers.spec_tree_chain[:num_reqs_after_padding]
-            ),
         )
 
 
@@ -452,102 +459,6 @@ def prepare_pos_seq_lens(
         seq_lens.shape[0],
         BLOCK_SIZE=1024,
     )
-
-
-@triton.jit
-def _apply_spec_tree_kernel(
-    parents_ptr,
-    parents_stride,
-    out_ptr,
-    out_stride,
-    pos_ptr,
-    idx_mapping_ptr,
-    query_start_loc_ptr,
-    cu_num_logits_ptr,
-    num_reqs,
-    TREE_SIZE: tl.constexpr,
-    PADDED_TREE_SIZE: tl.constexpr,
-):
-    batch_idx = tl.program_id(0)
-    row_block = tl.arange(0, PADDED_TREE_SIZE)
-    real = batch_idx < num_reqs
-    num_rows = tl.load(cu_num_logits_ptr + batch_idx + 1, mask=real, other=0) - tl.load(
-        cu_num_logits_ptr + batch_idx, mask=real, other=0
-    )
-    req_state_idx = tl.load(idx_mapping_ptr + batch_idx, mask=real, other=0)
-    parents = tl.load(
-        parents_ptr + req_state_idx * parents_stride + row_block,
-        mask=real & (row_block < TREE_SIZE),
-        other=0,
-    )
-    # Rows past the verify, and any row whose parent does not precede it,
-    # are a chain.
-    parents = tl.where(
-        (row_block > 0)
-        & (row_block < num_rows)
-        & (parents >= 0)
-        & (parents < row_block),
-        parents,
-        row_block - 1,
-    )
-    tl.store(
-        out_ptr + batch_idx * out_stride + row_block,
-        parents,
-        mask=row_block < TREE_SIZE,
-    )
-    if num_rows > 1:
-        depth = tl.zeros([PADDED_TREE_SIZE], dtype=tl.int32)
-        for i in range(1, TREE_SIZE):
-            parent = tl.sum(tl.where(row_block == i, parents, 0))
-            parent_depth = tl.sum(tl.where(row_block == parent, depth, 0))
-            depth = tl.where(row_block == i, parent_depth + 1, depth)
-        token_idx = tl.load(query_start_loc_ptr + batch_idx + 1) - num_rows + row_block
-        mask = (row_block > 0) & (row_block < num_rows)
-        pos = tl.load(pos_ptr + token_idx, mask=mask)
-        tl.store(pos_ptr + token_idx, pos + depth - row_block, mask=mask)
-
-
-class SpecTreeInputs:
-    """Tree verify inputs of a speculator that drafts trees: each step, its
-    per-request parent table (`BaseSpeculator.spec_tree_parents`) gathered
-    into batch order, and each verify row's position moved from
-    `context + row` to `context + depth`. Slot mappings stay those of a chain,
-    so a tree takes the KV slots of a chain with as many rows."""
-
-    def __init__(self, parents_by_req: torch.Tensor, input_buffers: InputBuffers):
-        self.parents_by_req = parents_by_req
-        tree_size = parents_by_req.shape[1]
-        chain = torch.arange(
-            -1, tree_size - 1, dtype=torch.int32, device=parents_by_req.device
-        )
-        self.chain = chain.expand(input_buffers.max_num_reqs, -1).contiguous()
-        self.parents = self.chain.clone()
-        input_buffers.spec_tree_chain = self.chain
-
-    def apply(self, input_batch: InputBatch, dummy: bool) -> None:
-        """Set `input_batch.spec_tree_parents`. Must run after slot mappings
-        are computed from the chain positions."""
-        num_reqs_padded = input_batch.num_reqs_after_padding
-        if dummy or input_batch.num_draft_tokens == 0:
-            input_batch.spec_tree_parents = self.chain[:num_reqs_padded]
-            return
-        # num_speculative_tokens + 1: the root and its drafts.
-        tree_size = self.parents.shape[1]
-        _apply_spec_tree_kernel[(num_reqs_padded,)](
-            self.parents_by_req,
-            self.parents_by_req.stride(0),
-            self.parents,
-            self.parents.stride(0),
-            input_batch.positions,
-            input_batch.idx_mapping,
-            input_batch.query_start_loc,
-            input_batch.cu_num_logits,
-            input_batch.num_reqs,
-            TREE_SIZE=tree_size,
-            PADDED_TREE_SIZE=triton.next_power_of_2(tree_size),
-            num_warps=1,
-        )
-        input_batch.spec_tree_parents = self.parents[:num_reqs_padded]
 
 
 @triton.jit
